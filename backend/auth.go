@@ -8,16 +8,19 @@ package main
 // the password can be changed from the settings, or on the server with
 // `thebar passwd`. THEBAR_PASSWORD in the environment overrides everything.
 //
-// The session cookie is stateless: expiry + HMAC(secret, expiry + password
-// fingerprint). Changing the password therefore logs everyone out.
+// A session is a random cookie plus a random token, listed on the server (see
+// sessions.go). Cookies aren't separated by port, so every other web app on the
+// same address receives ours; that is why the API also wants the token, which
+// the browser keeps in localStorage (separate per port). The token is only ever
+// handed out in reply to a password. Changing the password ends all sessions.
 
 import (
 	"bufio"
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"log"
@@ -26,7 +29,6 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -40,16 +42,22 @@ const (
 	sessionLife    = 30 * 24 * time.Hour
 	minPasswordLen = 8
 	maxPasswordLen = 72 // bcrypt only looks at the first 72 bytes
+	tokenHeader    = "X-TheBar"
 )
 
 // loginFailDelay slows down guessing; tests shorten it.
 var loginFailDelay = time.Second
+
+// sessionRecheck is how often an open stream makes sure its session still
+// exists (logout is noticed at once; this catches `thebar passwd` and expiry).
+var sessionRecheck = 10 * time.Second
 
 type Auth struct {
 	disabled     bool
 	plain        string // THEBAR_PASSWORD, if set
 	hashPath     string
 	secret       []byte
+	sessions     *Sessions
 	allowedHosts map[string]bool // extra host names accepted during first-run setup
 
 	pwMu     sync.Mutex // serialises setup and password changes
@@ -85,6 +93,7 @@ func NewAuth(dataDir string) (*Auth, error) {
 		}
 	}
 	a.secret = sec
+	a.sessions = NewSessions(filepath.Join(dataDir, "sessions.json"))
 	switch {
 	case a.disabled:
 		log.Printf("WARNING: authentication is disabled (THEBAR_AUTH=off)")
@@ -129,14 +138,17 @@ func writePasswordHash(path, pw string) error {
 	return os.Rename(tmp, path)
 }
 
-// fingerprint identifies the current password without revealing it.
+// fingerprint identifies the current password without revealing it. It's keyed,
+// because it ends up in the session list on disk.
 func (a *Auth) fingerprint() string {
 	src := []byte(a.plain)
 	if a.plain == "" {
 		src, _ = os.ReadFile(a.hashPath)
 	}
-	sum := sha256.Sum256(src)
-	return hex.EncodeToString(sum[:8])
+	m := hmac.New(sha256.New, a.secret)
+	m.Write([]byte("password|"))
+	m.Write(src)
+	return hex.EncodeToString(m.Sum(nil)[:16])
 }
 
 func (a *Auth) check(pw string) bool {
@@ -150,45 +162,86 @@ func (a *Auth) check(pw string) bool {
 	return bcrypt.CompareHashAndPassword([]byte(strings.TrimSpace(string(h))), []byte(pw)) == nil
 }
 
-func (a *Auth) sign(exp int64) string {
-	m := hmac.New(sha256.New, a.secret)
-	fmt.Fprintf(m, "v1|%d|%s", exp, a.fingerprint())
-	return base64.RawURLEncoding.EncodeToString(m.Sum(nil))
-}
-
-func (a *Auth) Valid(r *http.Request) bool {
-	if a.disabled {
-		return true
-	}
+// session finds the session of the request's cookie. A cookie alone proves
+// little: it's enough for logos, never for the API.
+func (a *Auth) session(r *http.Request) (cookie string, s session, ok bool) {
 	if !a.Configured() {
-		return false
+		return "", s, false
 	}
 	c, err := r.Cookie(cookieName)
 	if err != nil {
-		return false
+		return "", s, false
 	}
-	expS, sig, ok := strings.Cut(c.Value, ".")
-	if !ok {
-		return false
+	s, ok = a.sessions.Get(c.Value)
+	if !ok || s.Pass != a.fingerprint() {
+		return "", session{}, false
 	}
-	exp, err := strconv.ParseInt(expS, 10, 64)
-	if err != nil || time.Now().Unix() > exp {
-		return false
-	}
-	return hmac.Equal([]byte(sig), []byte(a.sign(exp)))
+	return c.Value, s, true
 }
 
-func (a *Auth) setCookie(w http.ResponseWriter, r *http.Request) {
-	exp := time.Now().Add(sessionLife).Unix()
+// CookieValid is for requests that can't carry the token (images).
+func (a *Auth) CookieValid(r *http.Request) bool {
+	if a.disabled {
+		return true
+	}
+	_, _, ok := a.session(r)
+	return ok
+}
+
+// Watch returns the request's context, cancelled as soon as its session ends,
+// so that long-running streams don't outlive a logout.
+func (a *Auth) Watch(r *http.Request) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(r.Context())
+	if a.disabled {
+		return ctx, cancel
+	}
+	go func() {
+		t := time.NewTicker(sessionRecheck)
+		defer t.Stop()
+		for {
+			ended := a.sessions.Ended() // before looking, so nothing slips through
+			if _, _, ok := a.session(r); !ok {
+				cancel()
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-ended:
+			case <-t.C:
+			}
+		}
+	}()
+	return ctx, cancel
+}
+
+func setSessionCookie(w http.ResponseWriter, r *http.Request, value string, expires time.Time) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     cookieName,
-		Value:    fmt.Sprintf("%d.%s", exp, a.sign(exp)),
+		Value:    value,
 		Path:     "/",
-		Expires:  time.Unix(exp, 0),
+		Expires:  expires,
 		HttpOnly: true,
 		Secure:   r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https",
 		SameSite: http.SameSiteLaxMode,
 	})
+}
+
+// logIn opens a new session and answers with its token. Only call this after
+// the request has proved it knows the password.
+func (a *Auth) logIn(w http.ResponseWriter, r *http.Request) {
+	if c, err := r.Cookie(cookieName); err == nil {
+		a.sessions.Remove(c.Value) // this browser's previous session
+	}
+	expires := time.Now().Add(sessionLife)
+	cookie, token, err := a.sessions.Open(a.fingerprint(), expires)
+	if err != nil {
+		log.Printf("open session: %v", err)
+		jsonError(w, 500, "Could not save the session.")
+		return
+	}
+	setSessionCookie(w, r, cookie, expires)
+	writeJSON(w, map[string]any{"ok": true, "token": token})
 }
 
 func clientIP(r *http.Request) string {
@@ -251,11 +304,32 @@ func (a *Auth) HandleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.clearFailures(ip)
-	a.setCookie(w, r)
-	writeJSON(w, map[string]bool{"ok": true})
+	a.logIn(w, r)
 }
 
+// HandleLogout ends this session on the server.
 func (a *Auth) HandleLogout(w http.ResponseWriter, r *http.Request) {
+	if c, err := r.Cookie(cookieName); err == nil {
+		if err := a.sessions.Remove(c.Value); err != nil {
+			log.Printf("logout: %v", err)
+		}
+	}
+	loggedOut(w)
+}
+
+// HandleLogoutEverywhere ends all sessions, this one included.
+func (a *Auth) HandleLogoutEverywhere(w http.ResponseWriter, r *http.Request) {
+	if err := a.sessions.Clear(); err != nil {
+		// gone from memory, but the file would bring them back after a restart
+		log.Printf("logout everywhere: %v", err)
+		jsonError(w, 500, "Could not save the session list.")
+		return
+	}
+	log.Printf("All sessions ended from %s", clientIP(r))
+	loggedOut(w)
+}
+
+func loggedOut(w http.ResponseWriter) {
 	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: "", Path: "/", MaxAge: -1})
 	writeJSON(w, map[string]bool{"ok": true})
 }
@@ -296,12 +370,11 @@ func (a *Auth) HandleSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	log.Printf("Password set up from %s", ip)
-	a.setCookie(w, r)
-	writeJSON(w, map[string]bool{"ok": true})
+	a.logIn(w, r)
 }
 
-// HandleChangePassword changes the password for a logged-in user. Everybody
-// else is logged out (their cookies stop matching); this browser gets a new one.
+// HandleChangePassword changes the password for a logged-in user. Every session
+// ends; this browser gets a new one.
 func (a *Auth) HandleChangePassword(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case a.disabled:
@@ -340,8 +413,10 @@ func (a *Auth) HandleChangePassword(w http.ResponseWriter, r *http.Request) {
 	}
 	a.clearFailures(ip)
 	log.Printf("Password changed from %s", ip)
-	a.setCookie(w, r)
-	writeJSON(w, map[string]bool{"ok": true})
+	if err := a.sessions.Clear(); err != nil {
+		log.Printf("change password: %v", err) // old sessions don't match the new password anyway
+	}
+	a.logIn(w, r)
 }
 
 // ---- first-run setup safety ----
@@ -408,6 +483,7 @@ func (a *Auth) isLocalHost(hostport string) bool {
 // csrfGuard rejects cross-site requests: state-changing calls must carry a
 // custom header (which browsers only send same-origin or after a CORS
 // preflight we never grant) and must not be flagged cross-site by the browser.
+// It guards the requests made without a session: login and first-time setup.
 func csrfGuard(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if blocked(r) {
@@ -422,28 +498,36 @@ func blocked(r *http.Request) bool {
 	if r.Method == http.MethodGet || r.Method == http.MethodHead {
 		return false
 	}
-	return r.Header.Get("X-TheBar") != "1" || r.Header.Get("Sec-Fetch-Site") == "cross-site"
+	return r.Header.Get(tokenHeader) == "" || r.Header.Get("Sec-Fetch-Site") == "cross-site"
 }
 
-// Middleware protects API routes. Non-GET requests must also carry a custom
-// header, which browsers won't send cross-site without CORS (CSRF guard).
+// Middleware protects API routes. Every request, reading ones included, needs
+// the session cookie and the matching token in a header. With the login turned
+// off, state-changing requests still need the header (CSRF guard).
 func (a *Auth) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !a.Valid(r) {
+		if a.disabled {
+			if blocked(r) {
+				jsonError(w, 403, "missing request header")
+				return
+			}
+			next.ServeHTTP(w, r)
+			return
+		}
+		cookie, s, ok := a.session(r)
+		if !ok || subtle.ConstantTimeCompare([]byte(hashSecret(r.Header.Get(tokenHeader))), []byte(s.Token)) != 1 {
 			jsonError(w, 401, "login required")
 			return
 		}
 		if blocked(r) {
-			jsonError(w, 403, "missing request header")
+			jsonError(w, 403, "cross-site request")
 			return
 		}
-		// slide the session: refresh the cookie when it's past half its life
-		if c, err := r.Cookie(cookieName); err == nil && !a.disabled {
-			if expS, _, ok := strings.Cut(c.Value, "."); ok {
-				if exp, _ := strconv.ParseInt(expS, 10, 64); time.Until(time.Unix(exp, 0)) < sessionLife/2 {
-					a.setCookie(w, r)
-				}
-			}
+		// slide the session: refresh it when it's past half its life
+		if time.Until(time.Unix(s.Expires, 0)) < sessionLife/2 {
+			expires := time.Now().Add(sessionLife)
+			a.sessions.Extend(cookie, expires)
+			setSessionCookie(w, r, cookie, expires)
 		}
 		next.ServeHTTP(w, r)
 	})

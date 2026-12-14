@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { api } from '../lib/api';
+  import { api, setToken } from '../lib/api';
 
   let password = $state('');
   let error = $state('');
@@ -10,7 +10,7 @@
     busy = true;
     error = '';
     try {
-      await api.post('/api/login', { password });
+      setToken((await api.post<{ token: string }>('/api/login', { password })).token);
       location.reload();
     } catch (err) {
       error = (err as Error).message;

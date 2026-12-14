@@ -46,7 +46,7 @@ The `THEBAR_VERSION=…` part stamps the build with the current commit, so Setti
 Open `http://<ip of your server>:8800`. The first time, TheBar asks you to **choose a password**; that's the whole setup.
 
 - First-time setup only works from your local network, with TheBar opened directly by its IP address (or a name like `server.local`), not through a reverse proxy. That keeps strangers from claiming a fresh install. Another name can be allowed with `THEBAR_ALLOWED_HOSTS`.
-- Change the password later in **Settings**. Doing so logs out all other devices.
+- Change the password later in **Settings**. Doing so logs out all other devices. **Log out everywhere**, next to **Log out**, does the same without a new password.
 - Forgot it? On the server: `docker exec -it thebar thebar passwd`. This also works instead of the web setup.
 - Prefer a config file? Set `THEBAR_PASSWORD` in `.env`; the settings page then shows it as managed there.
 
@@ -86,8 +86,9 @@ Per-container labels also work:
 What's in place:
 
 - One shared password, stored as a bcrypt hash (`data/password.hash`, readable only by root). Login attempts are limited per client.
-- Sessions are signed cookies (`HttpOnly`, `SameSite=Lax`, `Secure` when served over HTTPS, 30 days). Changing the password invalidates all of them.
-- Every state-changing request needs a custom header and is refused when the browser flags it as cross-site (CSRF). A strict Content-Security-Policy allows only TheBar's own scripts.
+- A login takes two things: a session cookie (`HttpOnly`, `SameSite=Lax`, `Secure` when served over HTTPS) and a token that the browser keeps in `localStorage` and sends with every API request. Browsers don't separate cookies by port, so other web apps on the same address receive TheBar's cookie; without the token it only gets them the app logos. The token is only handed out in reply to the password.
+- Sessions are listed on the server (`data/sessions.json`, hashes only) and last 30 days from last use. Logging out ends the session there, not just in the browser; changing the password ends all of them.
+- State-changing requests are refused when the browser flags them as cross-site, and need a custom header that other sites can't send (CSRF). A strict Content-Security-Policy allows only TheBar's own scripts.
 - First-time setup is limited to direct connections from the local network (see above).
 - The container runs as root, because it needs the Docker socket and has to write compose files owned by root. It doesn't expose any other service, and it makes no outbound calls other than to the Docker socket, the logo CDN (jsDelivr) and your registries (for update checks).
 
@@ -95,7 +96,7 @@ Not covered: a single shared password (no users or roles), no two-factor login. 
 
 ## How it works
 
-- `backend/` is a single Go binary with the frontend embedded. It talks to the Docker Engine API over the socket, follows the event stream for instant updates, polls stats every 3 s, and pushes everything to the browser over one Server-Sent Events connection. The first page load already contains all data (as an embedded JSON block).
+- `backend/` is a single Go binary with the frontend embedded. It talks to the Docker Engine API over the socket, follows the event stream for instant updates, polls stats every 3 s, and pushes everything to the browser over one server-sent event stream (read with `fetch`, so it can carry the session token).
 - `frontend/` is Svelte 5 + Vite. The main bundle is about 47 KB gzipped; the code editor (CodeMirror) and drag & drop load only when needed.
 - Logos come from [dashboard-icons](https://github.com/homarr-labs/dashboard-icons) (cached locally), falling back to the app's own favicon, then to a monogram. Card accent colours are picked from the logo.
 - The layout (order, groups, nicknames, …) is saved on the server, so every browser sees the same thing.

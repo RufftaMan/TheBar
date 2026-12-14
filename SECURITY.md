@@ -12,6 +12,7 @@ Include what you found, how to reproduce it, and what version or commit you test
 ## What counts
 
 - Getting access without the password, or reaching someone else's session
+- Doing anything beyond loading app logos with only the session cookie (other web apps on the same address receive it)
 - Reading or writing files outside TheBar's data folder and the compose files it manages
 - Running commands or reaching the Docker API without being logged in
 - Cross-site attacks (CSRF, XSS, DNS rebinding) against a logged-in or a not-yet-set-up TheBar

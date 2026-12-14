@@ -1,5 +1,6 @@
 <script lang="ts">
   import Icon from './Icon.svelte';
+  import { openStream } from '../lib/api';
   import type { Container } from '../lib/types';
 
   let { containers, selected = $bindable('') }: { containers: Container[]; selected?: string } = $props();
@@ -25,9 +26,8 @@
     if (!id) return;
     lines = [];
     ended = false;
-    const es = new EventSource(`/api/containers/${id}/logs?tail=400`);
-    es.addEventListener('lines', (e) => {
-      const batch: { s: number; t: string }[] = JSON.parse((e as MessageEvent).data);
+    const receive = (data: string) => {
+      const batch: { s: number; t: string }[] = JSON.parse(data);
       const add = batch.map((l) => {
         // docker prefixes each line with an RFC3339 timestamp
         const sp = l.t.indexOf(' ');
@@ -38,12 +38,19 @@
       });
       const next = lines.concat(add);
       lines = next.length > MAX ? next.slice(next.length - MAX) : next;
-    });
-    es.addEventListener('end', () => {
-      ended = true;
-      es.close();
-    });
-    return () => es.close();
+    };
+    const stream = openStream(
+      `/api/containers/${id}/logs?tail=400`,
+      {
+        lines: receive,
+        end: () => {
+          ended = true;
+          stream.close();
+        },
+      },
+      { open: () => (lines = []) }, // a reconnect sends the tail again
+    );
+    return () => stream.close();
   });
 
   const shown = $derived.by(() => {

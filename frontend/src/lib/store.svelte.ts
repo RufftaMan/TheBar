@@ -1,6 +1,6 @@
 // Global app state (Svelte 5 runes) + the live event stream.
 
-import { api, ApiError } from './api';
+import { api, ApiError, openStream, type Stream } from './api';
 import { clone, normalizeLayout } from './layout';
 import type { Container, HostInfo, Job, Layout, Sample } from './types';
 import type { DragState } from './dnd';
@@ -52,7 +52,7 @@ class AppState {
   toasts = $state<{ id: number; text: string; kind: 'info' | 'error' | 'ok' }[]>([]);
   confirm = $state<null | { title: string; body: string; ok: string; danger?: boolean; resolve: (v: boolean) => void }>(null);
 
-  private es: EventSource | null = null;
+  private stream: Stream | null = null;
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
 
   load(init: Init) {
@@ -74,60 +74,56 @@ class AppState {
   }
 
   connect() {
-    this.es?.close();
-    const es = new EventSource('/api/events');
-    this.es = es;
-    es.onopen = () => (this.connected = true);
-    es.onerror = () => {
-      this.connected = false;
-      // a 401 also lands here; check if we're still logged in
-      fetch('/api/init', { credentials: 'same-origin' }).then((r) => {
-        if (r.status === 401) location.reload();
-      });
-    };
-    es.addEventListener('containers', (e) => {
-      this.containers = JSON.parse((e as MessageEvent).data);
-    });
-    es.addEventListener('host', (e) => {
-      this.host = JSON.parse((e as MessageEvent).data);
-    });
-    es.addEventListener('updates', (e) => {
-      this.updatesChecked = JSON.parse((e as MessageEvent).data).checked;
-    });
-    es.addEventListener('stats', (e) => {
-      const latest: Record<string, Sample> = JSON.parse((e as MessageEvent).data);
-      const h = this.history;
-      for (const [id, s] of Object.entries(latest)) {
-        const arr = h[id] ? [...h[id], s] : [s];
-        h[id] = arr.length > HISTORY ? arr.slice(arr.length - HISTORY) : arr;
-      }
-      // drop history of containers that stopped
-      for (const id of Object.keys(h)) if (!(id in latest)) delete h[id];
-    });
-    es.addEventListener('layout', (e) => {
-      const d = JSON.parse((e as MessageEvent).data);
-      if (d.origin === clientId) {
-        this.rev = Math.max(this.rev, d.rev);
-        return;
-      }
-      this.layout = normalizeLayout(d.layout);
-      this.rev = d.rev;
-    });
-    es.addEventListener('job', (e) => {
-      const { job, line } = JSON.parse((e as MessageEvent).data) as { job: Job; line: string };
-      const i = this.jobs.findIndex((j) => j.id === job.id);
-      if (i === -1) {
-        this.jobs.push({ ...job, lines: line ? [line] : [] });
-        if (this.jobs.length > 30) this.jobs.splice(0, this.jobs.length - 30);
-      } else {
-        const j = this.jobs[i];
-        j.state = job.state;
-        j.ended = job.ended;
-        if (line) j.lines.push(line);
-        if (job.state === 'ok') this.toast(`Done: ${job.title}`, 'ok');
-        if (job.state === 'failed') this.toast(`Failed: ${job.title}`, 'error');
-      }
-    });
+    this.stream?.close();
+    this.stream = openStream(
+      '/api/events',
+      {
+        containers: (data) => {
+          this.containers = JSON.parse(data);
+        },
+        host: (data) => {
+          this.host = JSON.parse(data);
+        },
+        updates: (data) => {
+          this.updatesChecked = JSON.parse(data).checked;
+        },
+        stats: (data) => {
+          const latest: Record<string, Sample> = JSON.parse(data);
+          const h = this.history;
+          for (const [id, s] of Object.entries(latest)) {
+            const arr = h[id] ? [...h[id], s] : [s];
+            h[id] = arr.length > HISTORY ? arr.slice(arr.length - HISTORY) : arr;
+          }
+          // drop history of containers that stopped
+          for (const id of Object.keys(h)) if (!(id in latest)) delete h[id];
+        },
+        layout: (data) => {
+          const d = JSON.parse(data);
+          if (d.origin === clientId) {
+            this.rev = Math.max(this.rev, d.rev);
+            return;
+          }
+          this.layout = normalizeLayout(d.layout);
+          this.rev = d.rev;
+        },
+        job: (data) => {
+          const { job, line } = JSON.parse(data) as { job: Job; line: string };
+          const i = this.jobs.findIndex((j) => j.id === job.id);
+          if (i === -1) {
+            this.jobs.push({ ...job, lines: line ? [line] : [] });
+            if (this.jobs.length > 30) this.jobs.splice(0, this.jobs.length - 30);
+          } else {
+            const j = this.jobs[i];
+            j.state = job.state;
+            j.ended = job.ended;
+            if (line) j.lines.push(line);
+            if (job.state === 'ok') this.toast(`Done: ${job.title}`, 'ok');
+            if (job.state === 'failed') this.toast(`Failed: ${job.title}`, 'error');
+          }
+        },
+      },
+      { open: () => (this.connected = true), lost: () => (this.connected = false) },
+    );
   }
 
   /** Change the layout and save it (debounced). */
