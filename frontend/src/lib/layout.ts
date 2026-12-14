@@ -1,6 +1,7 @@
 // Turns the raw container list + the saved layout into groups and cards.
 // Pure functions only: easy to reason about, cheap to recompute.
 
+import { hasUpdate } from './updates';
 import type { CardPrefs, CardStatus, CardView, Container, GroupView, Layout, LinkInfo, TopItem } from './types';
 import { pretty } from './format';
 
@@ -283,8 +284,8 @@ export function buildView(containers: Container[], layout: Layout, linkHost: str
       isNew: layout.seen.length > 0 && !seen.has(rc.key),
       hidden: !!p?.hidden,
       series: rc.series,
-      update: all.some((c) => c.update === 'available'),
-      recreate: all.some((c) => c.update === 'recreate'),
+      update: all.some((c) => hasUpdate(c) && c.update === 'available'),
+      recreate: all.some((c) => hasUpdate(c) && c.update === 'recreate'),
       drift: all.some((c) => c.drift),
       note: p?.note || '',
       search: '',

@@ -45,6 +45,8 @@ type Container struct {
 	Aliases       []string          `json:"-"`
 	Volumes       []string          `json:"-"`
 	Tty           bool              `json:"-"`
+	EnvFiles      []string          `json:"-"`                // --env-file files the project was started with
+	Oneoff        bool              `json:"-"`                // a `compose run` container, not part of the service
 	Labels        map[string]string `json:"labels,omitempty"` // only thebar.* labels
 	Self          bool              `json:"self,omitempty"`
 
@@ -58,12 +60,17 @@ type Container struct {
 	Update    string    `json:"update,omitempty"`  // available | recreate | current | local | error
 	// when the image's registry last answered (Unix ms, 0: never), and whether
 	// the latest attempt failed
-	UpdateChecked int64  `json:"updateChecked,omitempty"`
-	UpdateFailed  bool   `json:"updateFailed,omitempty"`
-	Drift         bool   `json:"drift,omitempty"`   // compose file changed since creation
-	SizeRw        int64  `json:"sizeRw,omitempty"`  // writable layer bytes
-	VolSize       int64  `json:"volSize,omitempty"` // named volume bytes
-	Alert         string `json:"alert,omitempty"`   // human reason when something is wrong
+	UpdateChecked int64 `json:"updateChecked,omitempty"`
+	UpdateFailed  bool  `json:"updateFailed,omitempty"`
+	Drift         bool  `json:"drift,omitempty"` // compose file changed since creation
+	// automatic updates (see autoupdate.go)
+	UpdateMode     string      `json:"updateMode,omitempty"`     // off | notify | auto
+	UpdateBlocked  string      `json:"updateBlocked,omitempty"`  // why it can't be updated automatically
+	UpdateNoManual bool        `json:"updateNoManual,omitempty"` // ... and not by hand either
+	UpdateWait     *UpdateWait `json:"updateWait,omitempty"`     // an automatic update that isn't due yet
+	SizeRw         int64       `json:"sizeRw,omitempty"`         // writable layer bytes
+	VolSize        int64       `json:"volSize,omitempty"`        // named volume bytes
+	Alert          string      `json:"alert,omitempty"`          // human reason when something is wrong
 }
 
 type Inventory struct {
@@ -76,6 +83,7 @@ type Inventory struct {
 	enrich     func(*Container)      // icons, domains, updates, drift...
 	onCreate   func()                // called when a container is (re)created
 	onPull     func()                // called when an image was pulled
+	onLoad     func()                // called after the containers were re-read
 	dies       map[string][]time.Time
 
 	kick chan struct{}
@@ -227,6 +235,7 @@ func (inv *Inventory) load(ctx context.Context) {
 		// carry over slow-changing enrichments so they don't flicker
 		if old, ok := inv.containers[id]; ok {
 			c.SizeRw, c.VolSize, c.Update, c.Drift = old.SizeRw, old.VolSize, old.Update, old.Drift
+			c.UpdateMode, c.UpdateBlocked, c.UpdateNoManual, c.UpdateWait = old.UpdateMode, old.UpdateBlocked, old.UpdateNoManual, old.UpdateWait
 		}
 		c.Alert = inv.alertFor(c)
 	}
@@ -251,6 +260,9 @@ func (inv *Inventory) load(ctx context.Context) {
 	inv.mu.Unlock()
 	if changed {
 		inv.hub.Broadcast("containers", inv.List())
+	}
+	if inv.onLoad != nil {
+		inv.onLoad()
 	}
 }
 
@@ -348,6 +360,10 @@ func fromInspect(in *dInspect) *Container {
 	if f := l["com.docker.compose.project.config_files"]; f != "" {
 		c.ConfigFiles = strings.Split(f, ",")
 	}
+	if f := l["com.docker.compose.project.environment_file"]; f != "" {
+		c.EnvFiles = strings.Split(f, ",")
+	}
+	c.Oneoff = strings.EqualFold(l["com.docker.compose.oneoff"], "true")
 	if dep := l["com.docker.compose.depends_on"]; dep != "" {
 		for _, p := range strings.Split(dep, ",") {
 			if name, _, _ := strings.Cut(p, ":"); name != "" {

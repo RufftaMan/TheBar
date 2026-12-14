@@ -28,6 +28,7 @@ func newTestApp(t *testing.T, env map[string]string) *App {
 	a.icons = NewIcons(dir, a.inv)
 	a.proxy = NewProxy(a.inv)
 	a.updates = NewUpdates(a.d, a.inv)
+	a.updater = NewUpdater(a.d, a.inv, a.jobs, a.compose, a.updates, dir)
 	a.inv.load(context.Background())
 	a.static = map[string]*asset{"/index.html": {body: []byte("<html><!--INIT--></html>")}}
 	return a

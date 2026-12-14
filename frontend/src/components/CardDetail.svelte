@@ -8,7 +8,7 @@
   import { aggregate, last } from '../lib/stats';
   import { bytes, cores, pct, rate, since, timeAgo } from '../lib/format';
   import { cardAction, grafanaUrl, singleAction, updateCard } from '../lib/actions';
-  import { hasUpdate, isStale, staleText, updateSummary } from '../lib/updates';
+  import { hasUpdate, isStale, staleText, updateNotes, updateSummary } from '../lib/updates';
   import type { CardView, Container } from '../lib/types';
 
   let { card, accent }: { card: CardView; accent: string } = $props();
@@ -25,6 +25,8 @@
   const outdated = $derived(card.all.filter(hasUpdate).length);
   const updates = $derived(updateSummary(card.all, app.now));
   const doubtful = $derived(card.all.some((c) => isStale(c, app.now)));
+  const notes = $derived(updateNotes(card.all));
+  const updatable = $derived(card.all.some((c) => hasUpdate(c) && !c.updateNoManual));
   const composeFile = $derived(card.main.configFiles?.[0]);
   const images = $derived([...new Set(card.all.map((c) => c.image))]);
   const disk = $derived({
@@ -81,7 +83,7 @@
     {#if card.url}
       <a class="btn primary" href={card.url} target="_blank" rel="noopener noreferrer"><Icon name="external" size={14} />Open</a>
     {/if}
-    {#if (card.update || card.recreate) && card.project}
+    {#if updatable && card.project}
       <button
         class="btn update"
         onclick={() => updateCard(card)}
@@ -188,6 +190,7 @@
           {/if}
           {#if updates.checked}<span class:warn={doubtful} class:muted={!doubtful}> · checked {timeAgo(updates.checked, app.now)}</span>{/if}
           {#if doubtful && updates.checked}<span class="warn"> · may be outdated</span>{/if}
+          {#each notes as n}<div class="small" class:warn={n.warn} class:muted={!n.warn}>{n.text}</div>{/each}
         </dd>
         <dt>Status</dt>
         <dd>{uptimeOf(card.main)}{#if card.main.restartCount}<span class="muted"> · restarted {card.main.restartCount}×</span>{/if}{#if card.main.restartPolicy}<span class="muted"> · restart policy “{card.main.restartPolicy}”</span>{/if}</dd>

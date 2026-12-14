@@ -98,6 +98,7 @@ type dPort struct {
 
 type dContainerSummary struct {
 	ID     string `json:"Id"`
+	Labels map[string]string
 	Names  []string
 	Image  string
 	State  string
@@ -226,6 +227,22 @@ func (d *Docker) ImageInspect(ctx context.Context, ref string) (*dImage, error) 
 		return nil, err
 	}
 	return &out, nil
+}
+
+// TagImage adds the name repo:tag to an image, moving it if it's in use.
+func (d *Docker) TagImage(ctx context.Context, image, repo, tag string) error {
+	return d.post(ctx, "/images/"+image+"/tag", url.Values{"repo": {repo}, "tag": {tag}})
+}
+
+// RemoveImage drops a name, or the image itself when given the ID of an image
+// without names. Never forced: an image in use stays.
+func (d *Docker) RemoveImage(ctx context.Context, ref string) error {
+	resp, err := d.do(ctx, d.http, "DELETE", "/images/"+ref, nil)
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	return nil
 }
 
 // RemoteDigest asks the daemon (with its registry credentials) for the

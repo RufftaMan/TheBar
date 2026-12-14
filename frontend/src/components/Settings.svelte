@@ -2,6 +2,7 @@
   import Modal from './Modal.svelte';
   import Icon from './Icon.svelte';
   import Toggle from './Toggle.svelte';
+  import AutoUpdates from './AutoUpdates.svelte';
   import { api, setToken } from '../lib/api';
   import { app } from '../lib/store.svelte';
   import { timeAgo } from '../lib/format';
@@ -108,6 +109,8 @@
         <span class="muted">Last check: {timeAgo(app.updatesChecked, app.now)}. Runs automatically every 12 hours.</span>
       </div>
     </div>
+
+    <AutoUpdates />
 
     <div class="field">
       <span class="lbl">Layout</span>

@@ -8,12 +8,15 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -25,6 +28,7 @@ type Project struct {
 	Name     string
 	Dir      string
 	Files    []string
+	EnvFiles []string          // --env-file files, if the project was started with any
 	Services map[string]string // service -> config hash of its (first) container
 }
 
@@ -36,10 +40,16 @@ type Compose struct {
 	mu    sync.Mutex
 	drift map[string][]string // project -> services with drift
 	mtime map[string]time.Time
+	info  map[string]*projectInfo // project -> what the compose files say, as of the last drift check
+
+	// output runs a command and returns its stdout; tests replace it
+	output func(ctx context.Context, s step) (string, error)
+	loaded func() // called when info changed
 }
 
 func NewCompose(inv *Inventory, jobs *Jobs, dataDir string) *Compose {
-	return &Compose{inv: inv, jobs: jobs, dataDir: dataDir, drift: map[string][]string{}, mtime: map[string]time.Time{}}
+	return &Compose{inv: inv, jobs: jobs, dataDir: dataDir, drift: map[string][]string{}, mtime: map[string]time.Time{},
+		info: map[string]*projectInfo{}, output: runOutput}
 }
 
 func (c *Compose) Projects() map[string]*Project {
@@ -50,7 +60,7 @@ func (c *Compose) Projects() map[string]*Project {
 		}
 		p, ok := out[ct.Project]
 		if !ok {
-			p = &Project{Name: ct.Project, Dir: ct.WorkingDir, Files: ct.ConfigFiles, Services: map[string]string{}}
+			p = &Project{Name: ct.Project, Dir: ct.WorkingDir, Files: ct.ConfigFiles, EnvFiles: ct.EnvFiles, Services: map[string]string{}}
 			out[ct.Project] = p
 		}
 		if _, seen := p.Services[ct.Service]; !seen {
@@ -114,8 +124,12 @@ func (p *Project) args(override map[string]string, envFile string, cmd ...string
 		}
 		a = append(a, "-f", f)
 	}
+	envFiles := p.EnvFiles
 	if envFile != "" {
-		a = append(a, "--env-file", envFile)
+		envFiles = []string{envFile}
+	}
+	for _, f := range envFiles {
+		a = append(a, "--env-file", f)
 	}
 	return step{dir: p.Dir, env: composeEnv(p.Dir), args: append(a, cmd...)}
 }
@@ -181,6 +195,11 @@ func (c *Compose) Save(ctx context.Context, name, path, content string, baseMtim
 	if !strings.HasSuffix(content, "\n") {
 		content += "\n"
 	}
+	release, ok := c.jobs.Share(name)
+	if !ok {
+		return nil, busy(name)
+	}
+	defer release()
 
 	// validate using a temp copy in place of the real file
 	tmpDir, err := os.MkdirTemp(c.dataDir, "validate-")
@@ -304,25 +323,26 @@ func (c *Compose) ReadBackup(project, name string) (string, error) {
 // computeDrift compares the hash compose would use now with the hash stored on
 // the running containers.
 func (c *Compose) computeDrift(ctx context.Context, p *Project) []string {
-	out, err := RunQuick(ctx, p.args(nil, "", "config", "--hash", "*"))
+	info, err := c.load(ctx, p, "*")
 	var drift []string
 	if err == nil {
-		for _, line := range strings.Split(out, "\n") {
-			fs := strings.Fields(line)
-			if len(fs) != 2 {
-				continue
-			}
-			if have, ok := p.Services[fs[0]]; ok && have != "" && have != fs[1] {
-				drift = append(drift, fs[0])
+		for service, hash := range info.hashes {
+			if have, ok := p.Services[service]; ok && have != "" && have != hash {
+				drift = append(drift, service)
 			}
 		}
 	} else {
-		log.Printf("drift %s: %v: %s", p.Name, err, strings.TrimSpace(out))
+		log.Printf("drift %s: %v", p.Name, err)
+		info = &projectInfo{failed: true}
 	}
 	sort.Strings(drift)
 	c.mu.Lock()
 	c.drift[p.Name] = drift
+	c.info[p.Name] = info
 	c.mu.Unlock()
+	if c.loaded != nil {
+		defer c.loaded()
+	}
 	set := map[string]bool{}
 	for _, s := range drift {
 		set[s] = true
@@ -416,19 +436,17 @@ func (c *Compose) Action(ctx context.Context, name, action string, services []st
 		steps = []step{p.args(nil, "", append([]string{"up", "-d"}, services...)...)}
 	case "restart", "stop", "start":
 		steps = []step{p.args(nil, "", append([]string{action}, services...)...)}
-	case "update":
-		// same routine as the dockerUpdate.sh scripts: pull, recreate, drop old images
-		steps = []step{
-			p.args(nil, "", append([]string{"pull"}, services...)...),
-			p.args(nil, "", append([]string{"up", "-d"}, services...)...),
-			{dir: p.Dir, env: composeEnv(p.Dir), args: []string{"docker", "image", "prune", "-f"}},
-		}
 	default:
 		return nil, fmt.Errorf("unknown action %q", action)
 	}
-	title := map[string]string{"apply": "Apply config", "up": "Up", "restart": "Restart", "stop": "Stop", "start": "Start", "update": "Pull & recreate"}[action]
-	job := c.jobs.Start("compose:"+name, title+": "+what, steps)
-	// refresh drift once the job is done
+	title := map[string]string{"apply": "Apply config", "up": "Up", "restart": "Restart", "stop": "Stop", "start": "Start"}[action]
+	job := c.jobs.Start(name, title+": "+what, steps)
+	c.afterJob(name, job)
+	return job, nil
+}
+
+// afterJob refreshes containers and drift once a job on the project is done.
+func (c *Compose) afterJob(name string, job *Job) {
 	go func() {
 		for {
 			time.Sleep(2 * time.Second)
@@ -449,5 +467,130 @@ func (c *Compose) Action(ctx context.Context, name, action string, services []st
 			}
 		}
 	}()
-	return job, nil
+}
+
+// ---- reading the config ----
+
+type serviceConfig struct {
+	Image       string            `json:"image"`
+	Build       json.RawMessage   `json:"build"`
+	PullPolicy  string            `json:"pull_policy"`
+	NetworkMode string            `json:"network_mode"`
+	Ipc         string            `json:"ipc"`
+	Pid         string            `json:"pid"`
+	Labels      map[string]string `json:"labels"` // from the compose file only, not the image
+}
+
+// projectInfo is what the compose files of a project say right now.
+type projectInfo struct {
+	services map[string]serviceConfig
+	hashes   map[string]string // service -> config hash, as `up` would label it
+	failed   bool              // compose couldn't read the project
+}
+
+// load reads the project's config and the config hash of one service ("*": all).
+func (c *Compose) load(ctx context.Context, p *Project, service string) (*projectInfo, error) {
+	// --profile "*": services in a profile are part of the project too
+	out, err := c.output(ctx, p.args(nil, "", "--profile", "*", "config", "--format", "json"))
+	if err != nil {
+		return nil, err
+	}
+	var doc struct {
+		Services map[string]serviceConfig `json:"services"`
+	}
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		return nil, fmt.Errorf("can't read the compose config: %w", err)
+	}
+	hashed, cleanup, err := c.resolved(p, doc.Services)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+	out, err = c.output(ctx, hashed.args(nil, "", "--profile", "*", "config", "--hash", service))
+	if err != nil {
+		return nil, err
+	}
+	info := &projectInfo{services: doc.Services, hashes: map[string]string{}}
+	for _, line := range strings.Split(out, "\n") {
+		if fs := strings.Fields(line); len(fs) == 2 {
+			info.hashes[fs[0]] = fs[1]
+		}
+	}
+	return info, nil
+}
+
+// resolved prepares the project for `config --hash`. A service that borrows
+// another's namespace (network_mode: service:x, likewise ipc and pid) is
+// labelled by `up` with the hash of the config with "container:<id of x>" in
+// its place, so the plain command never matches it. Do the same replacement,
+// as an override file (JSON is YAML).
+func (c *Compose) resolved(p *Project, services map[string]serviceConfig) (*Project, func(), error) {
+	ids := map[string]string{} // service -> its first container
+	for _, ct := range c.inv.List() {
+		if ct.Project == p.Name && !ct.Oneoff && ids[ct.Service] == "" {
+			ids[ct.Service] = ct.ID
+		}
+	}
+	override := map[string]map[string]string{}
+	for name, s := range services {
+		for key, value := range map[string]string{"network_mode": s.NetworkMode, "ipc": s.Ipc, "pid": s.Pid} {
+			if other, ok := strings.CutPrefix(value, "service:"); ok && ids[other] != "" {
+				if override[name] == nil {
+					override[name] = map[string]string{}
+				}
+				override[name][key] = "container:" + ids[other]
+			}
+		}
+	}
+	if len(override) == 0 {
+		return p, func() {}, nil
+	}
+	b, err := json.Marshal(map[string]any{"services": override})
+	if err != nil {
+		return nil, nil, err
+	}
+	dir, err := os.MkdirTemp(c.dataDir, "validate-")
+	if err != nil {
+		return nil, nil, err
+	}
+	cleanup := func() { os.RemoveAll(dir) }
+	file := filepath.Join(dir, "namespaces.json")
+	if err := os.WriteFile(file, b, 0o600); err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	with := *p
+	with.Files = append(slices.Clone(p.Files), file)
+	return &with, cleanup, nil
+}
+
+// Info returns the config as of the last drift check, nil if not read yet.
+func (c *Compose) Info(project string) *projectInfo {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.info[project]
+}
+
+// runOutput runs a short command and returns what it printed on stdout; its
+// warnings would otherwise end up in the middle of the JSON.
+func runOutput(ctx context.Context, s step) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, s.args[0], s.args[1:]...)
+	cmd.Dir = s.dir
+	cmd.Env = s.env
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("%w: %s", err, strings.TrimSpace(stripANSI(stderr.String())))
+	}
+	return string(out), nil
+}
+
+// busy is the refusal while a project is being updated.
+type busy string
+
+func (b busy) Error() string {
+	return fmt.Sprintf("%s is being updated; try again when that's done", string(b))
 }

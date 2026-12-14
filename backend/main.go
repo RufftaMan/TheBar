@@ -42,6 +42,7 @@ type App struct {
 	icons   *Icons
 	proxy   *Proxy
 	updates *Updates
+	updater *Updater
 	self    string
 	static  map[string]*asset
 }
@@ -84,6 +85,7 @@ func main() {
 	a.icons = NewIcons(dataDir, a.inv)
 	a.proxy = NewProxy(a.inv)
 	a.updates = NewUpdates(a.d, a.inv)
+	a.updater = NewUpdater(a.d, a.inv, a.jobs, a.compose, a.updates, dataDir)
 	var err error
 	if a.auth, err = NewAuth(dataDir); err != nil {
 		log.Fatal(err)
@@ -105,6 +107,7 @@ func main() {
 	go a.icons.RunIndex(ctx)
 	go a.proxy.Run(ctx)
 	go a.updates.Run(ctx)
+	go a.updater.Run(ctx)
 
 	listen := env("THEBAR_LISTEN", "0.0.0.0:8800")
 	network := "tcp"
@@ -218,6 +221,10 @@ func (a *App) routes() http.Handler {
 		a.updates.CheckNow()
 		writeJSON(w, map[string]bool{"ok": true})
 	})
+	api.HandleFunc("GET /api/autoupdate", a.updater.HandleSettings)
+	api.HandleFunc("PUT /api/autoupdate", a.updater.HandleSetSettings)
+	api.HandleFunc("GET /api/autoupdate/{project}/{service}", a.updater.HandleService)
+	api.HandleFunc("PUT /api/autoupdate/{project}/{service}", a.updater.HandleSetService)
 	api.HandleFunc("GET /api/jobs", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, a.jobs.List()) })
 	mux.Handle("/api/", a.auth.Middleware(api))
 
@@ -333,6 +340,12 @@ func (a *App) containerAction(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, 400, "TheBar can't stop itself from here")
 		return
 	}
+	release, ok := a.jobs.Share(c.Project)
+	if !ok {
+		jsonError(w, http.StatusLocked, busy(c.Project).Error())
+		return
+	}
+	defer release()
 	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
 	defer cancel()
 	if err := a.d.Action(ctx, c.ID, action); err != nil {
@@ -439,8 +452,12 @@ func (a *App) putComposeFile(w http.ResponseWriter, r *http.Request) {
 	res, err := a.compose.Save(r.Context(), r.PathValue("project"), body.Path, body.Content, body.Mtime)
 	if err != nil {
 		code := 400
-		if errors.Is(err, errStale) {
+		var locked busy
+		switch {
+		case errors.Is(err, errStale):
 			code = 409
+		case errors.As(err, &locked):
+			code = http.StatusLocked
 		}
 		jsonError(w, code, err.Error())
 		return
@@ -487,12 +504,18 @@ func (a *App) composeAction(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	job, err := a.compose.Action(r.Context(), project, body.Action, body.Services)
+	var job *Job
+	var err error
+	if body.Action == "update" {
+		job, err = a.updater.Manual(project, body.Services)
+	} else {
+		job, err = a.compose.Action(r.Context(), project, body.Action, body.Services)
+	}
 	if err != nil {
 		jsonError(w, 400, err.Error())
 		return
 	}
-	writeJSON(w, job)
+	writeJSON(w, a.jobs.snapshot(job))
 }
 
 func contains(list []string, s string) bool {
