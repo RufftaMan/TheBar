@@ -128,6 +128,12 @@ func pinned(ref string) bool { return hexID.MatchString(ref) || strings.Contains
 // Without info (not read yet) only what's certain without it is reported.
 func (u *Updater) blocked(own, all []*Container, info *projectInfo) (reason string, noManual bool) {
 	project, service := own[0].Project, own[0].Service
+	// env files apply to the whole project, so one such container is enough
+	for _, c := range all {
+		if c.Project == project && c.EnvFileUntrusted {
+			return envRefusal(c.Name), true
+		}
+	}
 	for _, c := range own {
 		if c.Self {
 			return "this is TheBar itself", true
@@ -275,7 +281,7 @@ func (u *Updater) containers(ctx context.Context, match func(map[string]string) 
 		if err != nil {
 			return nil, err
 		}
-		c := fromInspect(in)
+		c := u.d.container(ctx, in)
 		c.Self = u.inv.self != "" && c.Name == u.inv.self
 		out = append(out, c)
 	}
@@ -552,6 +558,9 @@ func (u *Updater) Manual(name string, services []string) (*Job, error) {
 	p, err := u.compose.Project(name)
 	if err != nil {
 		return nil, err
+	}
+	if p.Distrusted != "" {
+		return nil, errors.New("can't update: " + envRefusal(p.Distrusted))
 	}
 	what := name
 	if len(services) > 0 {

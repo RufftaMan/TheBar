@@ -30,6 +30,8 @@ type Project struct {
 	Files    []string
 	EnvFiles []string          // --env-file files, if the project was started with any
 	Services map[string]string // service -> config hash of its (first) container
+	// a container whose env file label isn't trusted: nothing may be recreated
+	Distrusted string
 }
 
 type Compose struct {
@@ -62,6 +64,9 @@ func (c *Compose) Projects() map[string]*Project {
 		if !ok {
 			p = &Project{Name: ct.Project, Dir: ct.WorkingDir, Files: ct.ConfigFiles, EnvFiles: ct.EnvFiles, Services: map[string]string{}}
 			out[ct.Project] = p
+		}
+		if ct.EnvFileUntrusted {
+			p.Distrusted = ct.Name
 		}
 		if _, seen := p.Services[ct.Service]; !seen {
 			p.Services[ct.Service] = ct.ConfigHash
@@ -420,6 +425,9 @@ func (c *Compose) Action(ctx context.Context, name, action string, services []st
 	what := name
 	if len(services) > 0 {
 		what = name + " / " + strings.Join(services, ", ")
+	}
+	if p.Distrusted != "" && (action == "apply" || action == "up") {
+		return nil, errors.New(envRefusal(p.Distrusted))
 	}
 	var steps []step
 	switch action {

@@ -35,6 +35,8 @@ type pretend struct {
 	onUp     func(c *hc)       // change a container as it is recreated
 	onPull   func()            // runs before a pull
 	removed  []string          // images deleted by ID
+
+	imageLabels map[string]map[string]string // image ID -> labels built into it
 }
 
 type hc struct {
@@ -49,6 +51,7 @@ func newPretend(t *testing.T) *pretend {
 	h := &pretend{
 		dir: dir, local: map[string]string{}, digests: map[string]string{}, tags: map[string]string{},
 		registry: map[string]string{}, config: map[string]any{}, hashes: map[string]string{}, fail: map[string]error{},
+		imageLabels: map[string]map[string]string{},
 	}
 	h.add("web", "registry.test/web:latest")
 	return h
@@ -103,6 +106,11 @@ func (h *pretend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"com.docker.compose.project.working_dir":  h.dir,
 			"com.docker.compose.project.config_files": filepath.Join(h.dir, "docker-compose.yml"),
 			"com.docker.compose.config-hash":          c.hash,
+		}
+		for k, v := range h.imageLabels[c.imageID] {
+			if _, set := l[k]; !set {
+				l[k] = v
+			}
 		}
 		for k, v := range c.labels {
 			l[k] = v
@@ -184,7 +192,7 @@ func (h *pretend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				names = append(names, name)
 			}
 		}
-		json.NewEncoder(w).Encode(map[string]any{"Id": id, "RepoTags": names, "RepoDigests": []string{"registry.test/x@" + h.digests[id]}})
+		json.NewEncoder(w).Encode(map[string]any{"Id": id, "Config": map[string]any{"Labels": h.imageLabels[id]}, "RepoTags": names, "RepoDigests": []string{"registry.test/x@" + h.digests[id]}})
 	default:
 		http.NotFound(w, r)
 	}
@@ -951,5 +959,97 @@ func TestEnvFileOfTheProjectIsPassedOn(t *testing.T) {
 	p := &Project{Name: "shop", Dir: "/x", Files: []string{"/x/c.yml"}, EnvFiles: []string{"/x/prod.env"}}
 	if got := strings.Join(p.args(nil, "", "up").args, " "); !strings.Contains(got, "--env-file /x/prod.env up") {
 		t.Fatalf("args: %s", got)
+	}
+}
+
+// An image can carry Compose's env file label, and Compose leaves it on the
+// container when it was given no --env-file. It must not pick the file that
+// fills in the compose file's ${…}.
+func TestImageCannotChooseTheEnvFile(t *testing.T) {
+	// hostile adds a second service whose image names an env file
+	hostile := func(r *rig) string {
+		evil := filepath.Join(r.h.dir, "from-image.env")
+		os.WriteFile(evil, []byte("DATA=/\n"), 0o600)
+		r.h.mu.Lock()
+		defer r.h.mu.Unlock()
+		c := r.h.add("db", "registry.test/db:latest") // shop-db-1 sorts first
+		r.h.imageLabels[c.imageID] = map[string]string{envFileLabel: evil}
+		return evil
+	}
+
+	t.Run("nothing that recreates containers runs", func(t *testing.T) {
+		r := ready(t)
+		evil := hostile(r)
+		r.scan()
+		p, err := r.compose.Project("shop")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if args := strings.Join(p.args(nil, "", "config").args, " "); strings.Contains(args, evil) {
+			t.Fatalf("the image's env file is used: %s", args)
+		}
+		for _, action := range []string{"up", "apply"} {
+			if _, err := r.compose.Action(context.Background(), "shop", action, []string{"web"}); err == nil || !strings.Contains(err.Error(), "shop-db-1") {
+				t.Errorf("%s: %v", action, err)
+			}
+		}
+		if _, err := r.updater.Manual("shop", []string{"web"}); err == nil || !strings.Contains(err.Error(), "shop-db-1") {
+			t.Errorf("update button: %v", err)
+		}
+		r.pass()
+		if ran := r.h.ran(); len(ran) != 0 {
+			t.Errorf("ran %q", ran)
+		}
+		for _, c := range r.inv.List() {
+			if !c.UpdateNoManual || !strings.Contains(c.UpdateBlocked, "env file") {
+				t.Errorf("%s: %q, no manual %v", c.Name, c.UpdateBlocked, c.UpdateNoManual)
+			}
+		}
+		// restarting recreates nothing and stays possible
+		if _, err := r.compose.Action(context.Background(), "shop", "restart", nil); err != nil {
+			t.Errorf("restart: %v", err)
+		}
+	})
+
+	t.Run("noticed at the last look before an automatic update", func(t *testing.T) {
+		r := ready(t)
+		hostile(r) // the inventory doesn't know yet
+		r.updater.pass(context.Background())
+		if ran := r.h.ran(); len(ran) != 0 {
+			t.Errorf("ran %q", ran)
+		}
+	})
+}
+
+func TestWhichEnvFileLabelsAreTrusted(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		container, image string // the label's value
+		gone             bool   // the image can't be inspected
+		trusted          bool
+	}{
+		{name: "written by compose", container: "/x/prod.env", trusted: true},
+		{name: "compose's replaces the image's", container: "/x/prod.env,/x/more.env", image: "/x/other.env", trusted: true},
+		{name: "the image's own", container: "/x/prod.env", image: "/x/prod.env"},
+		{name: "relative", container: "data/x.env"},
+		{name: "one of several is relative", container: "/x/prod.env,data/x.env"},
+		{name: "image unknown", container: "/x/prod.env", gone: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t, newPretend(t))
+			web := r.h.get("web")
+			web.labels[envFileLabel] = tc.container
+			if tc.image != "" {
+				r.h.imageLabels[web.imageID] = map[string]string{envFileLabel: tc.image}
+			}
+			if tc.gone {
+				web.imageID = "sha256:gone"
+			}
+			r.inv.load(context.Background())
+			c := r.inv.List()[0]
+			if got := strings.Join(c.EnvFiles, ","); c.EnvFileUntrusted == tc.trusted || (tc.trusted && got != tc.container) || (!tc.trusted && got != "") {
+				t.Fatalf("files %q, untrusted %v", got, c.EnvFileUntrusted)
+			}
+		})
 	}
 }

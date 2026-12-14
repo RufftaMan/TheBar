@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"log"
+	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,36 +21,37 @@ type Port struct {
 
 // Container is what the frontend sees: live state plus enrichments.
 type Container struct {
-	ID            string            `json:"id"`
-	Name          string            `json:"name"`
-	Project       string            `json:"project,omitempty"`
-	Service       string            `json:"service,omitempty"`
-	Image         string            `json:"image"`
-	ImageID       string            `json:"imageId"`
-	State         string            `json:"state"`  // running, exited, restarting, paused, created, dead
-	Status        string            `json:"status"` // docker's human string
-	Health        string            `json:"health,omitempty"`
-	Created       string            `json:"created"`
-	StartedAt     string            `json:"startedAt,omitempty"`
-	FinishedAt    string            `json:"finishedAt,omitempty"`
-	ExitCode      int               `json:"exitCode"`
-	OOMKilled     bool              `json:"oomKilled,omitempty"`
-	RestartCount  int               `json:"restartCount"`
-	RestartPolicy string            `json:"restartPolicy,omitempty"`
-	NetworkMode   string            `json:"networkMode"`
-	Ports         []Port            `json:"ports"`
-	Exposed       []int             `json:"exposed,omitempty"`
-	DependsOn     []string          `json:"dependsOn,omitempty"`
-	ConfigFiles   []string          `json:"configFiles,omitempty"`
-	WorkingDir    string            `json:"workingDir,omitempty"`
-	ConfigHash    string            `json:"-"`
-	Aliases       []string          `json:"-"`
-	Volumes       []string          `json:"-"`
-	Tty           bool              `json:"-"`
-	EnvFiles      []string          `json:"-"`                // --env-file files the project was started with
-	Oneoff        bool              `json:"-"`                // a `compose run` container, not part of the service
-	Labels        map[string]string `json:"labels,omitempty"` // only thebar.* labels
-	Self          bool              `json:"self,omitempty"`
+	ID               string            `json:"id"`
+	Name             string            `json:"name"`
+	Project          string            `json:"project,omitempty"`
+	Service          string            `json:"service,omitempty"`
+	Image            string            `json:"image"`
+	ImageID          string            `json:"imageId"`
+	State            string            `json:"state"`  // running, exited, restarting, paused, created, dead
+	Status           string            `json:"status"` // docker's human string
+	Health           string            `json:"health,omitempty"`
+	Created          string            `json:"created"`
+	StartedAt        string            `json:"startedAt,omitempty"`
+	FinishedAt       string            `json:"finishedAt,omitempty"`
+	ExitCode         int               `json:"exitCode"`
+	OOMKilled        bool              `json:"oomKilled,omitempty"`
+	RestartCount     int               `json:"restartCount"`
+	RestartPolicy    string            `json:"restartPolicy,omitempty"`
+	NetworkMode      string            `json:"networkMode"`
+	Ports            []Port            `json:"ports"`
+	Exposed          []int             `json:"exposed,omitempty"`
+	DependsOn        []string          `json:"dependsOn,omitempty"`
+	ConfigFiles      []string          `json:"configFiles,omitempty"`
+	WorkingDir       string            `json:"workingDir,omitempty"`
+	ConfigHash       string            `json:"-"`
+	Aliases          []string          `json:"-"`
+	Volumes          []string          `json:"-"`
+	Tty              bool              `json:"-"`
+	EnvFiles         []string          `json:"-"`                // --env-file files the project was started with
+	EnvFileUntrusted bool              `json:"-"`                // the label naming them may come from the image
+	Oneoff           bool              `json:"-"`                // a `compose run` container, not part of the service
+	Labels           map[string]string `json:"labels,omitempty"` // only thebar.* labels
+	Self             bool              `json:"self,omitempty"`
 
 	// enrichments
 	WebPort   int       `json:"webPort,omitempty"`   // host port of the web UI
@@ -221,7 +224,7 @@ func (inv *Inventory) load(ctx context.Context) {
 			if err != nil {
 				return // removed in between
 			}
-			c := fromInspect(in)
+			c := inv.d.container(ctx, in)
 			mu.Lock()
 			next[c.ID] = c
 			mu.Unlock()
@@ -327,6 +330,42 @@ func (inv *Inventory) alertFor(c *Container) string {
 	return ""
 }
 
+const envFileLabel = "com.docker.compose.project.environment_file"
+
+// container is fromInspect, plus the one check that needs the image too.
+func (d *Docker) container(ctx context.Context, in *dInspect) *Container {
+	c := fromInspect(in)
+	if len(c.EnvFiles) > 0 && !d.envLabelTrusted(ctx, c.ImageID, in.Config.Labels[envFileLabel]) {
+		c.EnvFiles, c.EnvFileUntrusted = nil, true
+	}
+	return c
+}
+
+// envLabelTrusted reports whether it was Compose that named these env files.
+// Compose writes the label when given --env-file. Otherwise a label of that name
+// built into the image stays on the container, and would let the image pick the
+// file that fills in the compose file's ${…}. When in doubt, it isn't trusted.
+func (d *Docker) envLabelTrusted(ctx context.Context, image, label string) bool {
+	if slices.ContainsFunc(strings.Split(label, ","), func(f string) bool { return !filepath.IsAbs(f) }) {
+		return false // Compose records absolute paths
+	}
+	own, ok := d.envLabels.Load(image)
+	if !ok {
+		img, err := d.ImageInspect(ctx, image)
+		if err != nil {
+			return false
+		}
+		own = img.Config.Labels[envFileLabel]
+		d.envLabels.Store(image, own) // an image ID's labels never change
+	}
+	return own != label
+}
+
+// envRefusal is why nothing may be recreated in a project with such a container.
+func envRefusal(container string) string {
+	return container + " has an env file label that may come from its image, not from Compose (" + envFileLabel + ")"
+}
+
 func fromInspect(in *dInspect) *Container {
 	l := in.Config.Labels
 	c := &Container{
@@ -360,7 +399,7 @@ func fromInspect(in *dInspect) *Container {
 	if f := l["com.docker.compose.project.config_files"]; f != "" {
 		c.ConfigFiles = strings.Split(f, ",")
 	}
-	if f := l["com.docker.compose.project.environment_file"]; f != "" {
+	if f := l[envFileLabel]; f != "" {
 		c.EnvFiles = strings.Split(f, ",")
 	}
 	c.Oneoff = strings.EqualFold(l["com.docker.compose.oneoff"], "true")

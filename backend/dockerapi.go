@@ -14,12 +14,15 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
 type Docker struct {
 	http   *http.Client // short requests
 	stream *http.Client // long-lived streams (events, logs)
+
+	envLabels sync.Map // image ID -> that image's own env file label
 }
 
 func NewDocker(sock string) *Docker {
@@ -178,6 +181,7 @@ type dImage struct {
 	ID          string `json:"Id"`
 	RepoDigests []string
 	RepoTags    []string
+	Config      struct{ Labels map[string]string }
 }
 
 type dEvent struct {

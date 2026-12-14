@@ -115,8 +115,9 @@ TheBar only updates through the compose project: `docker compose pull`, then `up
 - it isn't running
 - another service or container uses its network (`network_mode: service:…` or `container:…`); an ordinary shared Docker network is fine
 - it is TheBar itself
+- a container in the project has Compose's env file label from its image rather than from Compose, which would let the image choose your `${…}` values. **Update** and **Apply** are then refused for the whole project
 
-The **Update** button still works for most of these, so read the reason before pressing it. It can't update TheBar, or a service whose files are missing.
+The **Update** button still works for most of these, so read the reason before pressing it. It can't update TheBar, a service whose files are missing, or a project with such a label.
 
 ### What happens during an update
 
