@@ -13,6 +13,22 @@ export interface Port {
   proto: string;
 }
 
+export type UpdateMode = 'off' | 'notify' | 'auto';
+
+/** One update in the history. */
+export interface UpdateRecord {
+  id: number;
+  time: number;
+  project: string;
+  service: string;
+  image: string;
+  from?: string;
+  to?: string;
+  trigger: 'auto' | 'manual';
+  result: 'running' | 'ok' | 'failed' | 'cancelled' | 'interrupted';
+  message?: string;
+}
+
 export interface Container {
   id: string;
   name: string;
@@ -47,6 +63,10 @@ export interface Container {
   update?: '' | 'available' | 'recreate' | 'current' | 'local';
   updateChecked?: number; // when the image's registry last answered
   updateFailed?: boolean; // the latest lookup didn't work
+  updateMode?: UpdateMode;
+  updateBlocked?: string; // why it can't be updated automatically
+  updateNoManual?: boolean; // ... and not by hand either
+  updateWait?: { due: number; since: number; replaced?: number }; // automatic, not due yet
   drift?: boolean;
   sizeRw?: number;
   volSize?: number;

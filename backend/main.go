@@ -42,6 +42,7 @@ type App struct {
 	icons   *Icons
 	proxy   *Proxy
 	updates *Updates
+	updater *Updater
 	self    string
 	static  map[string]*asset
 }
@@ -84,6 +85,7 @@ func main() {
 	a.icons = NewIcons(dataDir, a.inv)
 	a.proxy = NewProxy(a.inv)
 	a.updates = NewUpdates(a.d, a.inv)
+	a.updater = NewUpdater(a.d, a.inv, a.jobs, a.compose, a.updates, dataDir)
 	var err error
 	if a.auth, err = NewAuth(dataDir); err != nil {
 		log.Fatal(err)
@@ -105,6 +107,7 @@ func main() {
 	go a.icons.RunIndex(ctx)
 	go a.proxy.Run(ctx)
 	go a.updates.Run(ctx)
+	go a.updater.Run(ctx)
 
 	listen := env("THEBAR_LISTEN", "0.0.0.0:8800")
 	network := "tcp"
@@ -197,13 +200,14 @@ func (a *App) routes() http.Handler {
 	mux.HandleFunc("GET /icons/di/", a.loggedIn(a.icons.ServeDI))
 	mux.HandleFunc("GET /icons/fav/", a.loggedIn(a.icons.ServeFavicon))
 	mux.HandleFunc("POST /api/login", csrfGuard(a.auth.HandleLogin))
-	mux.HandleFunc("POST /api/logout", csrfGuard(a.auth.HandleLogout))
 	mux.HandleFunc("POST /api/setup", csrfGuard(a.auth.HandleSetup))
 
-	api.HandleFunc("GET /api/init", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, a.initPayload(r)) })
+	api.HandleFunc("GET /api/init", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, a.initPayload()) })
 	api.HandleFunc("GET /api/events", a.serveEvents)
 	api.HandleFunc("PUT /api/layout", a.putLayout)
 	api.HandleFunc("POST /api/password", a.auth.HandleChangePassword)
+	api.HandleFunc("POST /api/logout", a.auth.HandleLogout)
+	api.HandleFunc("POST /api/logout-everywhere", a.auth.HandleLogoutEverywhere)
 	api.HandleFunc("POST /api/containers/{id}/{action}", a.containerAction)
 	api.HandleFunc("GET /api/containers/{id}/logs", a.serveLogs)
 	api.HandleFunc("GET /api/compose/{project}", a.getCompose)
@@ -217,6 +221,10 @@ func (a *App) routes() http.Handler {
 		a.updates.CheckNow()
 		writeJSON(w, map[string]bool{"ok": true})
 	})
+	api.HandleFunc("GET /api/autoupdate", a.updater.HandleSettings)
+	api.HandleFunc("PUT /api/autoupdate", a.updater.HandleSetSettings)
+	api.HandleFunc("GET /api/autoupdate/{project}/{service}", a.updater.HandleService)
+	api.HandleFunc("PUT /api/autoupdate/{project}/{service}", a.updater.HandleSetService)
 	api.HandleFunc("GET /api/jobs", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, a.jobs.List()) })
 	mux.Handle("/api/", a.auth.Middleware(api))
 
@@ -247,7 +255,7 @@ func securityHeaders(h http.Handler) http.Handler {
 // loggedIn wraps a handler that is only for logged-in users but lives outside /api/.
 func (a *App) loggedIn(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !a.auth.Valid(r) {
+		if !a.auth.CookieValid(r) {
 			http.NotFound(w, r)
 			return
 		}
@@ -263,10 +271,9 @@ func millis(t time.Time) int64 {
 	return t.UnixMilli()
 }
 
-func (a *App) initPayload(r *http.Request) map[string]any {
-	if !a.auth.Valid(r) {
-		return map[string]any{"auth": false, "setup": !a.auth.Configured()}
-	}
+// initPayload is everything the dashboard needs to draw itself. It is only
+// served by the API, behind the login.
+func (a *App) initPayload() map[string]any {
 	layout, rev := a.store.Get()
 	return map[string]any{
 		"auth":            true,
@@ -284,7 +291,9 @@ func (a *App) initPayload(r *http.Request) map[string]any {
 }
 
 func (a *App) serveEvents(w http.ResponseWriter, r *http.Request) {
-	a.hub.Serve(w, r, func() []byte {
+	ctx, cancel := a.auth.Watch(r)
+	defer cancel()
+	a.hub.Serve(w, r.WithContext(ctx), func() []byte {
 		// a reconnecting browser gets a fresh snapshot first
 		var b bytes.Buffer
 		b.Write(sseMsg("containers", a.inv.List()))
@@ -331,6 +340,12 @@ func (a *App) containerAction(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, 400, "TheBar can't stop itself from here")
 		return
 	}
+	release, ok := a.jobs.Share(c.Project)
+	if !ok {
+		jsonError(w, http.StatusLocked, busy(c.Project).Error())
+		return
+	}
+	defer release()
 	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
 	defer cancel()
 	if err := a.d.Action(ctx, c.ID, action); err != nil {
@@ -363,7 +378,7 @@ func (a *App) serveLogs(w http.ResponseWriter, r *http.Request) {
 		T string `json:"t"`
 	}
 	ch := make(chan line, 1024)
-	ctx, cancel := context.WithCancel(r.Context())
+	ctx, cancel := a.auth.Watch(r)
 	defer cancel()
 	go func() {
 		err := a.d.Logs(ctx, c.ID, tail, true, c.Tty, func(s byte, t string) {
@@ -437,8 +452,12 @@ func (a *App) putComposeFile(w http.ResponseWriter, r *http.Request) {
 	res, err := a.compose.Save(r.Context(), r.PathValue("project"), body.Path, body.Content, body.Mtime)
 	if err != nil {
 		code := 400
-		if errors.Is(err, errStale) {
+		var locked busy
+		switch {
+		case errors.Is(err, errStale):
 			code = 409
+		case errors.As(err, &locked):
+			code = http.StatusLocked
 		}
 		jsonError(w, code, err.Error())
 		return
@@ -485,12 +504,18 @@ func (a *App) composeAction(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	job, err := a.compose.Action(r.Context(), project, body.Action, body.Services)
+	var job *Job
+	var err error
+	if body.Action == "update" {
+		job, err = a.updater.Manual(project, body.Services)
+	} else {
+		job, err = a.compose.Action(r.Context(), project, body.Action, body.Services)
+	}
 	if err != nil {
 		jsonError(w, 400, err.Error())
 		return
 	}
-	writeJSON(w, job)
+	writeJSON(w, a.jobs.snapshot(job))
 }
 
 func contains(list []string, s string) bool {
@@ -573,15 +598,15 @@ func (a *App) serveStatic(w http.ResponseWriter, r *http.Request) {
 	a.writeAsset(w, r, as, nil)
 }
 
-// serveIndex inlines the initial data so the page renders without waiting
-// for a second request.
+// serveIndex tells the page which screen to start with. It holds no data: a
+// page load carries only the cookie, which isn't proof enough (see auth.go).
 func (a *App) serveIndex(w http.ResponseWriter, r *http.Request) {
 	as, ok := a.static["/index.html"]
 	if !ok {
 		http.Error(w, "frontend not built", 500)
 		return
 	}
-	init, _ := json.Marshal(a.initPayload(r)) // json.Marshal escapes <, > and &
+	init, _ := json.Marshal(map[string]any{"auth": false, "setup": !a.auth.Configured(), "authEnabled": !a.auth.disabled})
 	// a JSON data block is never executed, so the CSP can forbid inline scripts
 	page := bytes.Replace(as.body, []byte("<!--INIT-->"), []byte(`<script id="init" type="application/json">`+string(init)+`</script>`), 1)
 	w.Header().Set("Cache-Control", "no-store")

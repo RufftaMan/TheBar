@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -46,6 +47,33 @@ func call(h http.Handler, method, path, body, addr, host string, hdr map[string]
 	return w
 }
 
+// login is what a browser holds after entering the password: the session cookie
+// and the token from the reply.
+type login struct {
+	cookie *http.Cookie
+	token  string
+}
+
+func loginFrom(w *httptest.ResponseRecorder) login {
+	var body struct{ Token string }
+	json.Unmarshal(w.Body.Bytes(), &body)
+	return login{sessionCookie(w), body.Token}
+}
+
+// as runs a request like call, as a logged-in browser.
+func as(h http.Handler, l login, method, path, body string) *httptest.ResponseRecorder {
+	return call(h, method, path, body, lan, "192.168.1.10:8800", map[string]string{"X-TheBar": l.token}, l.cookie)
+}
+
+func logIn(t *testing.T, h http.Handler, password string) login {
+	t.Helper()
+	w := call(h, "POST", "/api/login", `{"password":"`+password+`"}`, lan, "192.168.1.10:8800", nil)
+	if w.Code != 200 {
+		t.Fatalf("login: %d %s", w.Code, w.Body)
+	}
+	return loginFrom(w)
+}
+
 func sessionCookie(w *httptest.ResponseRecorder) *http.Cookie {
 	for _, c := range w.Result().Cookies() {
 		if c.Name == cookieName && c.Value != "" {
@@ -61,6 +89,8 @@ func (a *Auth) handlers() http.Handler {
 	mux.HandleFunc("POST /api/setup", csrfGuard(a.HandleSetup))
 	api := http.NewServeMux()
 	api.HandleFunc("POST /api/password", a.HandleChangePassword)
+	api.HandleFunc("POST /api/logout", a.HandleLogout)
+	api.HandleFunc("POST /api/logout-everywhere", a.HandleLogoutEverywhere)
 	api.HandleFunc("GET /api/ping", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("pong")) })
 	mux.Handle("/api/", a.Middleware(api))
 	return mux
@@ -85,14 +115,14 @@ func TestFirstRunSetup(t *testing.T) {
 	if w.Code != 200 {
 		t.Fatalf("setup: %d %s", w.Code, w.Body)
 	}
-	c := sessionCookie(w)
-	if c == nil {
+	l := loginFrom(w)
+	if l.cookie == nil || l.token == "" {
 		t.Fatal("setup did not log the user in")
 	}
 	if !a.Configured() {
 		t.Fatal("not configured after setup")
 	}
-	if w := call(h, "GET", "/api/ping", "", lan, "192.168.1.10:8800", nil, c); w.Code != 200 {
+	if w := as(h, l, "GET", "/api/ping", ""); w.Code != 200 {
 		t.Fatalf("API with the new session: %d", w.Code)
 	}
 	// the hash on disk is a bcrypt hash, readable only by us, and not the password
@@ -173,7 +203,7 @@ func TestPasswordRules(t *testing.T) {
 	}
 }
 
-func setupDone(t *testing.T, env map[string]string) (*Auth, http.Handler, *http.Cookie) {
+func setupDone(t *testing.T, env map[string]string) (*Auth, http.Handler, login) {
 	t.Helper()
 	a, _ := newAuth(t, env)
 	h := a.handlers()
@@ -181,19 +211,21 @@ func setupDone(t *testing.T, env map[string]string) (*Auth, http.Handler, *http.
 	if w.Code != 200 {
 		t.Fatalf("setup: %d %s", w.Code, w.Body)
 	}
-	return a, h, sessionCookie(w)
+	return a, h, loginFrom(w)
 }
 
 func TestChangePassword(t *testing.T) {
 	a, h, c1 := setupDone(t, nil)
 	// a second device logged in earlier
-	other := sessionCookie(call(h, "POST", "/api/login", `{"password":"first password"}`, "192.168.1.30:1", "192.168.1.10:8800", nil))
-	do := func(body string, c *http.Cookie) *httptest.ResponseRecorder {
-		return call(h, "POST", "/api/password", body, lan, "192.168.1.10:8800", nil, c)
+	other := logIn(t, h, "first password")
+	do := func(body string, l login) *httptest.ResponseRecorder {
+		return as(h, l, "POST", "/api/password", body)
 	}
 
 	if w := do(`{"current":"wrong one","next":"second password"}`, c1); w.Code != 403 {
 		t.Fatalf("wrong current password: %d, want 403 (401 would mean \"not logged in\")", w.Code)
+	} else if loginFrom(w).token != "" {
+		t.Fatal("a wrong password must not yield a token")
 	}
 	if w := do(`{"current":"first password","next":"short"}`, c1); w.Code != 400 {
 		t.Fatalf("weak new password: %d, want 400", w.Code)
@@ -209,15 +241,20 @@ func TestChangePassword(t *testing.T) {
 	if w.Code != 200 {
 		t.Fatalf("change: %d %s", w.Code, w.Body)
 	}
-	fresh := sessionCookie(w)
-	if fresh == nil {
-		t.Fatal("this browser must stay logged in (new cookie expected)")
+	fresh := loginFrom(w)
+	if fresh.cookie == nil || fresh.token == "" || fresh.token == c1.token {
+		t.Fatal("this browser must stay logged in (new cookie and token expected)")
 	}
-	if w := call(h, "GET", "/api/ping", "", lan, "192.168.1.10:8800", nil, fresh); w.Code != 200 {
+	if w := as(h, fresh, "GET", "/api/ping", ""); w.Code != 200 {
 		t.Fatalf("new session: %d", w.Code)
 	}
-	for name, c := range map[string]*http.Cookie{"the old session": c1, "the other device": other} {
-		if w := call(h, "GET", "/api/ping", "", lan, "192.168.1.10:8800", nil, c); w.Code != 401 {
+	for name, l := range map[string]login{
+		"the old session":           c1,
+		"the other device":          other,
+		"the new cookie, old token": {fresh.cookie, c1.token},
+		"the old cookie, new token": {c1.cookie, fresh.token},
+	} {
+		if w := as(h, l, "GET", "/api/ping", ""); w.Code != 401 {
 			t.Errorf("%s still works after a password change (%d)", name, w.Code)
 		}
 	}
@@ -229,17 +266,168 @@ func TestChangePassword(t *testing.T) {
 	}
 }
 
+// `thebar passwd` runs as a separate process: the running server only notices
+// that the hash file changed.
+func TestPasswordChangedOnTheServerEndsSessions(t *testing.T) {
+	a, h, l := setupDone(t, nil)
+	if err := writePasswordHash(a.hashPath, "set from the shell"); err != nil {
+		t.Fatal(err)
+	}
+	if w := as(h, l, "GET", "/api/ping", ""); w.Code != 401 {
+		t.Fatalf("old session: %d, want 401", w.Code)
+	}
+}
+
+// Another web app on the same address receives the cookie (cookies aren't
+// separated by port). On its own it must get nowhere in the API.
+func TestCookieAloneIsNotEnough(t *testing.T) {
+	_, h, l := setupDone(t, nil)
+	for name, token := range map[string]string{"no header": "", "the old fixed value": "1", "a guess": "AAAAAAAA", "the cookie value": l.cookie.Value} {
+		for _, req := range [][2]string{{"GET", "/api/ping"}, {"POST", "/api/logout"}, {"POST", "/api/logout-everywhere"}} {
+			w := call(h, req[0], req[1], "", lan, "192.168.1.10:8800", map[string]string{"X-TheBar": token}, l.cookie)
+			if w.Code != 401 {
+				t.Errorf("%s, %s %s: %d, want 401", name, req[0], req[1], w.Code)
+			}
+			if loginFrom(w).token != "" || sessionCookie(w) != nil {
+				t.Errorf("%s: a cookie-only request was given credentials", name)
+			}
+		}
+	}
+	// the token alone is just as useless
+	if w := call(h, "GET", "/api/ping", "", lan, "192.168.1.10:8800", map[string]string{"X-TheBar": l.token}); w.Code != 401 {
+		t.Errorf("token without cookie: %d, want 401", w.Code)
+	}
+	if w := as(h, l, "GET", "/api/ping", ""); w.Code != 200 {
+		t.Fatalf("the owner: %d", w.Code)
+	}
+}
+
+func TestCrossSiteRequestsAreRefused(t *testing.T) {
+	_, h, l := setupDone(t, nil)
+	w := call(h, "POST", "/api/logout", "", lan, "192.168.1.10:8800",
+		map[string]string{"X-TheBar": l.token, "Sec-Fetch-Site": "cross-site"}, l.cookie)
+	if w.Code != 403 {
+		t.Fatalf("got %d, want 403", w.Code)
+	}
+}
+
+func TestLogoutEndsTheSessionOnTheServer(t *testing.T) {
+	_, h, l := setupDone(t, nil)
+	other := logIn(t, h, "first password")
+	if w := as(h, l, "POST", "/api/logout", ""); w.Code != 200 {
+		t.Fatalf("logout: %d %s", w.Code, w.Body)
+	}
+	// someone who copied both secrets before the logout
+	if w := as(h, l, "GET", "/api/ping", ""); w.Code != 401 {
+		t.Fatalf("a logged out session still works: %d", w.Code)
+	}
+	if w := as(h, other, "GET", "/api/ping", ""); w.Code != 200 {
+		t.Fatalf("logout ended another device's session too: %d", w.Code)
+	}
+}
+
+func TestLogoutEverywhere(t *testing.T) {
+	_, h, l := setupDone(t, nil)
+	other := logIn(t, h, "first password")
+	if w := as(h, l, "POST", "/api/logout-everywhere", ""); w.Code != 200 {
+		t.Fatalf("logout everywhere: %d %s", w.Code, w.Body)
+	}
+	for _, x := range []login{l, other} {
+		if w := as(h, x, "GET", "/api/ping", ""); w.Code != 401 {
+			t.Fatalf("a session survived: %d", w.Code)
+		}
+	}
+}
+
+func TestSessionsSurviveARestartAsHashes(t *testing.T) {
+	_, dir := newAuth(t, nil)
+	a, err := NewAuth(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := a.handlers()
+	l := loginFrom(call(h, "POST", "/api/setup", `{"password":"first password"}`, lan, "192.168.1.10:8800", nil))
+	gone := logIn(t, h, "first password")
+	as(h, gone, "POST", "/api/logout", "")
+
+	path := filepath.Join(dir, "sessions.json")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{l.token, l.cookie.Value} {
+		if strings.Contains(string(b), secret) {
+			t.Fatal("sessions.json holds a usable secret, not just its hash")
+		}
+	}
+	if st, _ := os.Stat(path); st.Mode().Perm() != 0o600 {
+		t.Fatalf("sessions.json mode %v, want 0600", st.Mode().Perm())
+	}
+
+	again, err := NewAuth(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h2 := again.handlers()
+	if w := as(h2, l, "GET", "/api/ping", ""); w.Code != 200 {
+		t.Fatalf("after a restart: %d, want 200", w.Code)
+	}
+	if w := as(h2, gone, "GET", "/api/ping", ""); w.Code != 401 {
+		t.Fatalf("a logged out session came back after a restart: %d", w.Code)
+	}
+}
+
+func TestOldSessionRefreshKeepsTheToken(t *testing.T) {
+	a, h, l := setupDone(t, nil)
+	a.sessions.Extend(l.cookie.Value, time.Now().Add(time.Hour)) // nearly expired
+	// a request with just the cookie must not be able to keep the session alive
+	if w := call(h, "GET", "/api/ping", "", lan, "192.168.1.10:8800", nil, l.cookie); w.Code != 401 || sessionCookie(w) != nil {
+		t.Fatalf("cookie only: %d, cookie %v", w.Code, sessionCookie(w))
+	}
+	w := as(h, l, "GET", "/api/ping", "")
+	c := sessionCookie(w)
+	if c == nil || c.Value != l.cookie.Value || c.Expires.Before(time.Now().Add(29*24*time.Hour)) {
+		t.Fatalf("expected the cookie to be refreshed, got %v", c)
+	}
+	s, ok := a.sessions.Get(c.Value)
+	if !ok || s.Expires < time.Now().Add(29*24*time.Hour).Unix() {
+		t.Fatal("the server's expiry was not extended")
+	}
+	if w := as(h, login{c, l.token}, "GET", "/api/ping", ""); w.Code != 200 {
+		t.Fatalf("the token must survive the refresh: %d", w.Code)
+	}
+}
+
+func TestExpiredSession(t *testing.T) {
+	a, h, l := setupDone(t, nil)
+	a.sessions.Extend(l.cookie.Value, time.Now().Add(-time.Minute))
+	if w := as(h, l, "GET", "/api/ping", ""); w.Code != 401 {
+		t.Fatalf("got %d, want 401", w.Code)
+	}
+}
+
+func TestLoginTurnedOff(t *testing.T) {
+	a, _ := newAuth(t, map[string]string{"THEBAR_AUTH": "off"})
+	h := a.handlers()
+	if w := call(h, "GET", "/api/ping", "", lan, "192.168.1.10:8800", map[string]string{"X-TheBar": ""}); w.Code != 200 {
+		t.Fatalf("GET: %d", w.Code)
+	}
+	if w := call(h, "POST", "/api/logout", "", lan, "192.168.1.10:8800", nil); w.Code != 200 {
+		t.Fatalf("POST with the header: %d", w.Code)
+	}
+	if w := call(h, "POST", "/api/logout", "", lan, "192.168.1.10:8800", map[string]string{"X-TheBar": ""}); w.Code != 403 {
+		t.Fatalf("POST without the header: %d, want 403", w.Code)
+	}
+}
+
 func TestChangePasswordIsNotPossibleWhenSetByEnvironment(t *testing.T) {
 	a, _ := newAuth(t, map[string]string{"THEBAR_PASSWORD": "from the environment"})
 	h := a.handlers()
 	if a.Configured() != true || !a.ManagedByEnv() {
 		t.Fatal("env password should count as configured")
 	}
-	c := sessionCookie(call(h, "POST", "/api/login", `{"password":"from the environment"}`, lan, "192.168.1.10:8800", nil))
-	if c == nil {
-		t.Fatal("login with the env password failed")
-	}
-	if w := call(h, "POST", "/api/password", `{"current":"from the environment","next":"something else"}`, lan, "192.168.1.10:8800", nil, c); w.Code != 409 {
+	l := logIn(t, h, "from the environment")
+	if w := as(h, l, "POST", "/api/password", `{"current":"from the environment","next":"something else"}`); w.Code != 409 {
 		t.Fatalf("got %d, want 409", w.Code)
 	}
 	if w := call(h, "POST", "/api/setup", `{"password":"another password"}`, lan, "192.168.1.10:8800", nil); w.Code != 409 {
@@ -266,11 +454,11 @@ func TestLoginRateLimit(t *testing.T) {
 }
 
 func TestChangePasswordAttemptsAreRateLimited(t *testing.T) {
-	_, h, c := setupDone(t, nil)
+	_, h, l := setupDone(t, nil)
 	for i := 0; i < 10; i++ {
-		call(h, "POST", "/api/password", `{"current":"guess","next":"second password"}`, lan, "192.168.1.10:8800", nil, c)
+		as(h, l, "POST", "/api/password", `{"current":"guess","next":"second password"}`)
 	}
-	if w := call(h, "POST", "/api/password", `{"current":"first password","next":"second password"}`, lan, "192.168.1.10:8800", nil, c); w.Code != 429 {
+	if w := as(h, l, "POST", "/api/password", `{"current":"first password","next":"second password"}`); w.Code != 429 {
 		t.Fatalf("got %d, want 429", w.Code)
 	}
 }
@@ -290,7 +478,8 @@ func TestLegacyGeneratedPasswordFileIsRemoved(t *testing.T) {
 }
 
 func TestSessionCookieIsHardened(t *testing.T) {
-	_, h, c := setupDone(t, nil)
+	_, h, l := setupDone(t, nil)
+	c := l.cookie
 	if !c.HttpOnly || c.SameSite != http.SameSiteLaxMode {
 		t.Fatalf("cookie flags: HttpOnly=%v SameSite=%v", c.HttpOnly, c.SameSite)
 	}

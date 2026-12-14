@@ -9,7 +9,7 @@
   import { bytes, cores, pct, rate, since, timeAgo } from '../lib/format';
   import { markSeen, toggleCard } from '../lib/actions';
   import { draggable } from '../lib/dnd';
-  import { hasUpdate, isStale, staleText } from '../lib/updates';
+  import { hasUpdate, isStale, isStuck, staleText, waitText } from '../lib/updates';
   import type { CardView } from '../lib/types';
 
   // list: where the card lives ("top" or "g:<groupId>"); empty = not draggable (search results, hidden list)
@@ -23,6 +23,9 @@
   const running = $derived(card.status.running > 0);
   // which containers the update hints are about (only worth naming if there are several)
   const outdated = $derived(card.all.filter(hasUpdate).map((c) => c.name));
+  const stuck = $derived(card.all.filter(isStuck));
+  const waiting = $derived(card.all.filter((c) => hasUpdate(c) && c.updateWait));
+  const keeps = $derived(waiting.some((c) => c.updateWait!.replaced));
   const stale = $derived(card.all.filter((c) => isStale(c, app.now)));
   const uptime = $derived.by(() => {
     const m = card.main;
@@ -109,6 +112,16 @@
               : 'A newer image is already downloaded, but the container still runs the old one. Open the card to update.') +
               (card.all.length > 1 ? `\nContainers: ${outdated.join(', ')}` : '')}>
             <Icon name="download" size={12} stroke={2.4} />Update available
+          </span>
+        {/if}
+        {#if stuck.length}
+          <span class="hint drift" title={stuck.map((c) => `${c.name}: ${c.updateBlocked}`).join('\n')}>
+            <Icon name="alert" size={12} stroke={2.4} />{stuck.some((c) => c.updateNoManual) ? "Can't update" : "Can't auto-update"}
+          </span>
+        {/if}
+        {#if waiting.length}
+          <span class="hint" class:drift={keeps} class:dim={!keeps} title={waiting.map((c) => `${c.name}: ${waitText(c)}`).join('\n')}>
+            <Icon name="download" size={12} stroke={2.2} />{keeps ? 'Keeps waiting' : 'Waiting to update'}
           </span>
         {/if}
         {#if stale.length}

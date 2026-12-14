@@ -2,7 +2,8 @@
   import Modal from './Modal.svelte';
   import Icon from './Icon.svelte';
   import Toggle from './Toggle.svelte';
-  import { api } from '../lib/api';
+  import AutoUpdates from './AutoUpdates.svelte';
+  import { api, setToken } from '../lib/api';
   import { app } from '../lib/store.svelte';
   import { timeAgo } from '../lib/format';
 
@@ -33,7 +34,7 @@
     pwBusy = true;
     pwError = '';
     try {
-      await api.post('/api/password', { current: pwCurrent, next: pwNew });
+      setToken((await api.post<{ token: string }>('/api/password', { current: pwCurrent, next: pwNew })).token);
       pwCurrent = pwNew = pwRepeat = '';
       app.toast('Password changed. Other devices were logged out.', 'ok');
     } catch (err) {
@@ -44,6 +45,18 @@
 
   async function logout() {
     await api.post('/api/logout');
+    setToken('');
+    location.reload();
+  }
+  async function logoutEverywhere() {
+    if (!(await app.ask('Log out everywhere?', 'Every browser has to enter the password again, this one too.', 'Log out everywhere'))) return;
+    try {
+      await api.post('/api/logout-everywhere');
+    } catch (e) {
+      app.toast((e as Error).message, 'error');
+      return;
+    }
+    setToken('');
     location.reload();
   }
   function restoreGroups() {
@@ -97,6 +110,8 @@
       </div>
     </div>
 
+    <AutoUpdates />
+
     <div class="field">
       <span class="lbl">Layout</span>
       <div class="row">
@@ -130,7 +145,10 @@
           </form>
           <span class="hint">Forgot it? On the server run <code>docker exec -it thebar thebar passwd</code>.</span>
         {/if}
-        <div class="row"><button class="btn" onclick={logout}><Icon name="logout" size={14} />Log out</button></div>
+        <div class="row">
+          <button class="btn" onclick={logout}><Icon name="logout" size={14} />Log out</button>
+          <button class="btn" onclick={logoutEverywhere}><Icon name="logout" size={14} />Log out everywhere</button>
+        </div>
       </div>
     {/if}
 

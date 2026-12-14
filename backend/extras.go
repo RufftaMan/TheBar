@@ -178,8 +178,14 @@ type Updates struct {
 	every      time.Duration // between scheduled full checks
 	settle     time.Duration // before a local re-check
 
-	d      *Docker
-	inv    *Inventory
+	d   *Docker
+	inv *Inventory
+	// observe hears what each registry serves and whether the local image is
+	// that one; checked runs after every check (both set by the Updater)
+	observe func(ref, digest string, current bool, at time.Time)
+	checked func()
+	now     func() time.Time // when a registry answer was received
+
 	mu     sync.RWMutex
 	byRef  map[string]string // image ref -> available | current | local
 	imgID  map[string]string // image ref -> local image ID
@@ -192,7 +198,7 @@ type Updates struct {
 func NewUpdates(d *Docker, inv *Inventory) *Updates {
 	return &Updates{
 		d: d, inv: inv,
-		startDelay: time.Minute, every: 12 * time.Hour, settle: 2 * time.Second,
+		startDelay: time.Minute, every: 12 * time.Hour, settle: 2 * time.Second, now: time.Now,
 		byRef: map[string]string{}, imgID: map[string]string{}, remote: map[string]lookup{},
 		kick: make(chan struct{}, 1), local: make(chan struct{}, 1),
 	}
@@ -332,7 +338,7 @@ func (u *Updates) check(ctx context.Context, online bool) {
 				l.failed = true
 				remote[ref] = l
 			} else {
-				remote[ref] = lookup{digest: digest, at: time.Now()}
+				remote[ref] = lookup{digest: digest, at: u.now()}
 			}
 		}
 		cancel()
@@ -347,6 +353,9 @@ func (u *Updates) check(ctx context.Context, online bool) {
 			}
 		}
 		res[ref] = st
+		if u.observe != nil {
+			u.observe(ref, known, st == "current", remote[ref].at)
+		}
 	}
 	u.mu.Lock()
 	u.byRef, u.imgID, u.remote = res, ids, remote
@@ -363,9 +372,37 @@ func (u *Updates) check(ctx context.Context, online bool) {
 			len(refs), n["available"], n["current"], n["local"], failed)
 	}
 	u.inv.Update(u.apply)
+	if u.checked != nil {
+		u.checked()
+	}
 	if online {
 		u.inv.hub.Broadcast("updates", u.Summary())
 	}
+}
+
+// Lookup asks the registry about one image right now, and returns what it
+// serves along with the ID of the local image of that name.
+func (u *Updates) Lookup(ctx context.Context, ref string) (digest, localID string, err error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	img, err := u.d.ImageInspect(ctx, ref)
+	if err != nil {
+		return "", "", err
+	}
+	if digest, err = u.d.RemoteDigest(ctx, ref); err != nil {
+		return "", "", err
+	}
+	at, st := u.now(), "available"
+	if hasDigest(img, digest) {
+		st = "current"
+	}
+	u.mu.Lock()
+	u.byRef[ref], u.imgID[ref], u.remote[ref] = st, img.ID, lookup{digest: digest, at: at}
+	u.mu.Unlock()
+	if u.observe != nil {
+		u.observe(ref, digest, st == "current", at)
+	}
+	return digest, img.ID, nil
 }
 
 // apply writes the update info onto a container and reports whether it changed.

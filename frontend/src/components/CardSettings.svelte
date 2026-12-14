@@ -1,6 +1,7 @@
 <script lang="ts">
   import Icon from './Icon.svelte';
   import Toggle from './Toggle.svelte';
+  import UpdateSettings from './UpdateSettings.svelte';
   import { app } from '../lib/store.svelte';
   import { api } from '../lib/api';
   import { buildView } from '../lib/layout';
@@ -25,6 +26,9 @@
     return [...v.cards.values()].filter((c) => c.key !== card.key).sort((a, b) => a.title.localeCompare(b.title));
   });
   const parentValue = $derived(prefs.parent === undefined ? '__auto' : prefs.parent === '' ? '__own' : prefs.parent);
+
+  // the compose services behind this card, for their update settings
+  const services = $derived([...new Map(card.all.filter((c) => c.project && c.service && !c.self).map((c) => [`${c.project}/${c.service}`, c])).values()]);
 
   // icon picker
   let iconQuery = $state('');
@@ -119,6 +123,19 @@
     </select>
     <span class="hint">Folding puts this container inside another card, like a database inside its app.</span>
   </label>
+
+  {#if services.length}
+    <div class="field">
+      <span class="lbl">Image updates</span>
+      {#each services as c (`${c.project}/${c.service}`)}
+        <UpdateSettings project={c.project!} service={c.service!} named={services.length > 1} />
+      {/each}
+      <span class="hint">
+        Automatic updates also need the switch in TheBar's Settings. Commands run for this service's updates, by hand or automatic, with <code>sh</code> inside TheBar's
+        container, as root, for at most 10 minutes. A failed “before” command cancels the update.
+      </span>
+    </div>
+  {/if}
 
   <label class="switchrow">
     <span class="txt">

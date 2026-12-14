@@ -1,4 +1,5 @@
 import { tick } from 'svelte';
+import { hasUpdate } from './updates';
 import { app, composeAction, containerAction } from './store.svelte';
 import type { CardView, Container, GroupView } from './types';
 
@@ -114,11 +115,11 @@ export async function singleAction(c: Container, action: 'start' | 'stop' | 'res
 /** Pull the newest image(s) and recreate the card's compose services. */
 export async function updateCard(card: CardView) {
   if (!card.project) return;
-  const services = [...new Set(card.all.filter((c) => c.project === card.project && (c.update === 'available' || c.update === 'recreate')).map((c) => c.service!))];
+  const services = [...new Set(card.all.filter((c) => c.project === card.project && hasUpdate(c) && !c.updateNoManual).map((c) => c.service!))];
   if (!services.length) return;
   const ok = await app.ask(
     `Update ${card.title}?`,
-    `Downloads the newest image, recreates ${services.join(', ')} and removes old unused images. ${card.title} will be unavailable for a few seconds.`,
+    `Downloads the newest image, recreates ${services.join(', ')} and removes old unused images. The replaced image is kept. ${card.title} will be unavailable for a few seconds.`,
     'Update',
   );
   if (ok) composeAction(card.project, 'update', services);
@@ -181,7 +182,7 @@ export function planGroup(group: GroupView): GroupPlan {
     }
     return m;
   };
-  const update = pick((c) => c.update === 'available' || c.update === 'recreate');
+  const update = pick((c) => hasUpdate(c) && !c.updateNoManual);
   const drift = pick((c) => !!c.drift);
   const count = (m: Map<string, string[]>) => [...m.values()].reduce((n, v) => n + v.length, 0);
   return {

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { api } from '../lib/api';
+  import { api, setToken } from '../lib/api';
 
   let password = $state('');
   let repeat = $state('');
@@ -17,7 +17,7 @@
     busy = true;
     error = '';
     try {
-      await api.post('/api/setup', { password });
+      setToken((await api.post<{ token: string }>('/api/setup', { password })).token);
       location.reload(); // the server logged us in
     } catch (err) {
       error = (err as Error).message;
